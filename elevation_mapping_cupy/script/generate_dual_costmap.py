@@ -2,16 +2,21 @@
 """Fuse Livox and RoboSense point clouds into a rolling ROS1 OccupancyGrid.
 
 Run with python3. The default inputs are /livox/points and /rslidar_points.
-The default output is /dual_costmap in odom, centered on base_link.
+Publish /dual_costmap_local and /dual_costmap_global in odom, centered on base_link.
 Each grid starts unknown. Clear the vehicle footprint and measured free rays.
 The base_link XY plane is the reference for height filtering and the RoboSense height.
 Sensor-frame exclusion boxes apply before projection, followed by the imu_link filter.
 """
 
+import ctypes as ct
+from pathlib import Path
+from time import perf_counter
+
 import message_filters
 import numpy as np
 import rospy
 import tf2_ros
+from rospy.numpy_msg import numpy_msg
 from nav_msgs.msg import OccupancyGrid
 from sensor_msgs.msg import PointCloud2, PointField
 
@@ -24,6 +29,33 @@ IMU_BOX_MAX = np.array([0.40, 0.40, 0.25])
 # Match the unpadded base_link rectangle in nav2_params_offline_livox_50hz.yaml.
 FOOTPRINT_HALF_LENGTH = 0.775
 FOOTPRINT_HALF_WIDTH = 0.40
+
+
+GridMessage = numpy_msg(OccupancyGrid)
+
+
+def load_trace():
+    lib = Path(__file__).resolve().with_name('_costmap_trace.so')
+    try:
+        trace = ct.CDLL(str(lib)).trace_v1
+    except (OSError, AttributeError):
+        return None
+    trace.restype = None
+    trace.argtypes = [np.ctypeslib.ndpointer(np.int8, 2, flags='C_CONTIGUOUS,WRITEABLE'),
+                      ct.c_int, ct.c_double, ct.c_double,
+                      np.ctypeslib.ndpointer(np.float64, 2, flags='C_CONTIGUOUS'),
+                      ct.c_size_t, np.ctypeslib.ndpointer(np.uint8, 2, flags='C_CONTIGUOUS,WRITEABLE')]
+    return trace
+
+
+def downsample_global(grid):
+    """Preserve any hit; a free coarse cell needs four known free children."""
+    a, b = grid[::2, ::2], grid[::2, 1::2]
+    c, d = grid[1::2, ::2], grid[1::2, 1::2]
+    result = np.maximum(np.maximum(a, b), np.maximum(c, d))
+    mixed = (result == FREE) & ((a | b | c | d) != FREE)
+    result[mixed] = UNKNOWN
+    return result
 
 
 def clear_footprint(grid, origin, resolution, robot_pose):
@@ -121,7 +153,8 @@ class DualCostmap:
     def __init__(self):
         livox_topic = rospy.get_param("~livox_topic", "/livox/points")
         rslidar_topic = rospy.get_param("~rslidar_topic", "/rslidar_points")
-        output_topic = rospy.get_param("~output_topic", "dual_costmap")
+        output_topic = rospy.get_param("~output_topic", "dual_costmap_local")
+        global_topic = rospy.get_param("~global_output_topic", "dual_costmap_global")
         self.costmap_frame = rospy.get_param("~costmap_frame", "odom")
         self.robot_frame = rospy.get_param("~robot_frame", "base_link")
         self.rslidar_frame = rospy.get_param("~rslidar_frame", "rslidar")
@@ -130,12 +163,12 @@ class DualCostmap:
         self.rslidar_extrinsic = None
 
         self.resolution = rospy.get_param("~resolution", 0.10)
-        self.local_size = rospy.get_param("~local_size", 20.0)
+        self.local_size = rospy.get_param("~local_size", 30.0)
         self.rslidar_height = rospy.get_param("~rslidar_height", 0.88)
         self.min_obstacle_height = rospy.get_param("~min_obstacle_height", 0.2)
         self.max_obstacle_height = rospy.get_param("~max_obstacle_height", 2.0)
         self.min_clear_height = rospy.get_param("~min_clear_height", -0.20)
-        self.sensor_max_range = rospy.get_param("~sensor_max_range", 15.0)
+        self.sensor_max_range = rospy.get_param("~sensor_max_range", 25.0)
         self.min_points_per_cell = rospy.get_param("~min_points_per_cell", 10)
         self.min_range = rospy.get_param("~min_range", 0.25)
         sync_slop = rospy.get_param("~sync_slop", 0.075)
@@ -146,12 +179,25 @@ class DualCostmap:
         if not self.min_clear_height <= self.min_obstacle_height <= self.max_obstacle_height:
             raise ValueError("Expected min_clear_height <= min_obstacle_height <= max_obstacle_height")
         self.n_cells = int(round(self.local_size / self.resolution))
-        if self.n_cells < 1 or self.min_points_per_cell < 1:
-            raise ValueError("The map and obstacle point threshold must be at least one cell/point")
+        global_size = rospy.get_param("~global_size", 50.0)
+        self.global_cells = int(round(global_size / self.resolution))
+        if not 0 < self.n_cells <= self.global_cells or self.min_points_per_cell < 1:
+            raise ValueError("Fine output must fit global grid and point threshold must be positive")
+        for size, cells in ((self.local_size, self.n_cells), (global_size, self.global_cells)):
+            if cells % 2 or not np.isclose(cells * self.resolution, size):
+                raise ValueError("Map sizes must be even multiples of resolution")
+        if not np.isfinite(self.sensor_max_range):
+            raise ValueError("sensor_max_range must be finite")
+        self.native = load_trace() if rospy.get_param("~native_trace", True) else None
+        self.visited = np.empty((self.global_cells, self.global_cells), dtype=np.uint8)
+        self.timings = []
+        rospy.loginfo("Single-frame dual grid: %.1f m global, %.1f m local, %s rays",
+                      global_size, self.local_size, "C++" if self.native else "NumPy")
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
         self.tf_timeout = rospy.Duration(0.15)
         self.publisher = rospy.Publisher(output_topic, OccupancyGrid, queue_size=1)
+        self.global_publisher = rospy.Publisher(global_topic, OccupancyGrid, queue_size=1)
         self.cloud_subscribers = [
             message_filters.Subscriber(topic, PointCloud2, queue_size=1, buff_size=8 * 1024 * 1024)
             for topic in (livox_topic, rslidar_topic)
@@ -160,9 +206,9 @@ class DualCostmap:
             self.cloud_subscribers, queue_size=5, slop=sync_slop
         )
         self.synchronizer.registerCallback(self.on_cloud_pair)
-        rospy.loginfo("Dual costmap: %s + %s -> %s (%s, pair slop %.3f s)",
+        rospy.loginfo("Dual costmap: %s + %s -> %s and %s (%s, pair slop %.3f s)",
                       livox_topic, rslidar_topic, self.publisher.resolved_name,
-                      self.costmap_frame, sync_slop)
+                      self.global_publisher.resolved_name, self.costmap_frame, sync_slop)
         rospy.loginfo("Livox uses TF; RoboSense height above %s plane is %.2f m; "
                       "obstacles start at %.2f m", self.robot_frame, self.rslidar_height,
                       self.min_obstacle_height)
@@ -232,6 +278,7 @@ class DualCostmap:
         return obstacles, (translation[:2], endpoints)
 
     def on_cloud_pair(self, livox, rslidar):
+        self.started = perf_counter()
         try:
             livox_stamp, rslidar_stamp = livox.header.stamp, rslidar.header.stamp
             if livox_stamp.is_zero() or rslidar_stamp.is_zero():
@@ -262,35 +309,73 @@ class DualCostmap:
         except (tf2_ros.TransformException, KeyError, ValueError, TypeError) as error:
             rospy.logwarn_throttle(5.0, "Skipping dual costmap pair: %s", error)
 
-    def publish_grid(self, stamp, robot_pose, obstacles, rays):
-        _, robot_position = robot_pose
-        origin = robot_position[:2] - self.n_cells * self.resolution / 2.0
-        grid = np.full((self.n_cells, self.n_cells), UNKNOWN, dtype=np.int8)
-        indices = np.floor((obstacles - origin) / self.resolution).astype(np.intp)
-        cols, rows = indices.T
-        valid = ((cols >= 0) & (cols < self.n_cells) & (rows >= 0) & (rows < self.n_cells))
-        linear_indices = rows[valid] * self.n_cells + cols[valid]
-        counts = np.bincount(linear_indices, minlength=grid.size).reshape(grid.shape)
-        grid[counts >= self.min_points_per_cell] = OCCUPIED
-        # Self returns must not stop rays from reaching the surrounding map.
-        clear_footprint(grid, origin, self.resolution, robot_pose)
-        for sensor, endpoints in rays:
-            offsets = endpoints - sensor
-            distance = np.linalg.norm(offsets, axis=1)
-            scale = self.sensor_max_range / np.maximum(distance, self.sensor_max_range)
-            sensor_cell = (sensor - origin) / self.resolution
-            endpoint_cells = sensor_cell + offsets * scale[:, None] / self.resolution
-            raytrace_free(grid, sensor_cell, endpoint_cells)
+    def trace(self, frame, origin, sensor, endpoints):
+        sensor_cell = (sensor - origin) / self.resolution
+        offsets = endpoints - sensor
+        distance = np.hypot(offsets[:, 0], offsets[:, 1])
+        scale = self.sensor_max_range / np.maximum(distance, self.sensor_max_range)
+        cells = sensor_cell + offsets * (scale / self.resolution)[:, None]
+        # Deduplicate before the full DDA clipping pass, keeping the first ray
+        # per endpoint cell. Leave out-of-bounds endpoints to the clipper.
+        n = self.global_cells
+        if self.native and ((sensor_cell >= 0) & (sensor_cell < n)).all():
+            self.visited.fill(0)
+            self.native(frame, n, *sensor_cell, np.ascontiguousarray(cells, dtype=np.float64),
+                        len(cells), self.visited)
+            return
+        ij = np.floor(cells).astype(np.intp)
+        valid = (ij[:, 0] >= 0) & (ij[:, 0] < n) & (ij[:, 1] >= 0) & (ij[:, 1] < n)
+        key = ij[:, 1] * n + ij[:, 0]
+        key[~valid] = n*n + np.arange(np.count_nonzero(~valid))
+        _, first = np.unique(key, return_index=True)
+        raytrace_free(frame, sensor_cell, cells[np.sort(first)])
 
-        message = OccupancyGrid()
-        message.header.stamp = stamp
-        message.header.frame_id = self.costmap_frame
-        message.info.resolution = self.resolution
-        message.info.width = message.info.height = self.n_cells
-        message.info.origin.position.x, message.info.origin.position.y = origin
-        message.info.origin.orientation.w = 1.0
-        message.data = grid.ravel().tolist()
-        self.publisher.publish(message)
+    def send(self, publisher, grid, origin, stamp, resolution):
+        # rospy's NumPy serializer avoids boxing each int8 as a Python integer.
+        msg = GridMessage()
+        msg.header.stamp = stamp
+        msg.header.frame_id = self.costmap_frame
+        msg.info.resolution = resolution
+        msg.info.height, msg.info.width = grid.shape
+        msg.info.origin.position.x, msg.info.origin.position.y = origin
+        msg.info.origin.orientation.w = 1.0
+        msg.data = grid.ravel()
+        publisher.publish(msg)
+
+    def publish_grid(self, stamp, robot_pose, obstacles, rays):
+        projected = perf_counter()
+        # Anchor both grids to the same odom lattice. No observations survive a frame.
+        center = robot_pose[1][:2]
+        if not np.isfinite(center).all():
+            raise ValueError("Invalid robot position")
+        n = self.global_cells
+        origin = (2 * np.rint(center / (2 * self.resolution)) - n // 2) * self.resolution
+        cols, rows = np.floor((obstacles - origin) / self.resolution).astype(np.intp).T
+        valid = (cols >= 0) & (cols < n) & (rows >= 0) & (rows < n)
+        counts = np.bincount(rows[valid]*n + cols[valid], minlength=n*n)
+        frame = np.full((n, n), UNKNOWN, dtype=np.int8)
+        frame[counts.reshape(n, n) >= self.min_points_per_cell] = OCCUPIED
+        clear_footprint(frame, origin, self.resolution, robot_pose)
+        marked = perf_counter()
+        for sensor, endpoints in rays:
+            self.trace(frame, origin, sensor, endpoints)
+        traced = perf_counter()
+        start = (n - self.n_cells) // 2
+        end = start + self.n_cells
+        fine = frame[start:end, start:end]
+        fine_origin = origin + start * self.resolution
+        coarse = downsample_global(frame)
+        pooled = perf_counter()
+        self.send(self.publisher, fine, fine_origin, stamp, self.resolution)
+        self.send(self.global_publisher, coarse, origin, stamp, 2*self.resolution)
+        times = np.diff([self.started, projected, marked, traced, pooled, perf_counter()])*1000
+        self.timings.append(times)
+        if len(self.timings) >= 100:
+            total = np.sum(self.timings, axis=1)
+            rospy.loginfo("Dual grid ms/100 frames: mean stages TF+project/mark/trace/crop+pool/publish "
+                          "%s, total p50/p95 %.1f/%.1f ms",
+                          np.mean(self.timings, axis=0).round(2), *np.percentile(total, [50, 95]))
+            self.timings.clear()
 
 
 if __name__ == "__main__":
